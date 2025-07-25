@@ -130,20 +130,21 @@ title_col, update_col = st.columns([5, 1])
 with title_col:
     st.subheader("Sunderstorm DevTools 🔧")
 with update_col:
-    if st.button("Update – July 2, 2024"):
+    if st.button("Update – July 25, 2025"):
         st.session_state["show_update"] = True
 
 if st.session_state["show_update"]:
     st.info(
         """
-**Update – July 2, 2024**
+**Update – July 25, 2025**
 
 ### What’s new
+- **Notes Section** – you can now assign notes to projects, as well modify them on the 'Projects' page
 - **Excel upload support** – you can now upload `.xlsx`, `.xlsm`, and `.xls` files alongside CSV.
 - **Projects filters** – quickly narrow saved projects by *name*, *author*, and sort by date.
 - **No‑expiry toggle** – set a project to “∞ no expiration” or re‑enable auto‑expiry with one click.
 - **Project editing** – load any project, make changes, then click **⟲ Update this Project** to overwrite it.
-- **Update panel** – click **“Update – July 2 2024”** in the header to reopen these notes at any time.
+- **Update panel** – click **“Update – July 25 2025”** in the header to reopen these notes at any time.
 - **Simplified UI** – cleaner workspace and projects layout.
 """
     )
@@ -190,8 +191,56 @@ Click **🔄 Reset workspace** (top‑left of the page) any time you want to c
     )
 
 
-# ── S3 HELPERS ────────────────────────────────────────────────────────────
-def _zip_project(author: str, name: str, snippet: str, data_map: dict) -> bytes:
+# --- Update project notes helper ---
+def update_project_notes(project_id: str, notes: str):
+    """
+    Persist *notes* in TWO places so they stay in‑sync:
+    1) index/<project_id>.json  (lightweight meta used by the Projects list)
+    2) projects/<project_id>.zip → meta.json  (full snapshot loaded into Workspace)
+    """
+    notes = notes.strip()
+    # ---- 1) Update lightweight meta ----
+    meta_key = f"index/{project_id}.json"
+    meta_obj = s3.get_object(Bucket=S3_BUCKET, Key=meta_key)
+    meta = json.loads(meta_obj["Body"].read())
+    meta["notes"] = notes
+    s3.put_object(
+        Bucket=S3_BUCKET,
+        Key=meta_key,
+        Body=json.dumps(meta).encode(),
+        ContentType="application/json",
+    )
+
+    # ---- 2) Update meta.json inside the ZIP snapshot ----
+    zip_key = f"projects/{project_id}.zip"
+    zip_obj = s3.get_object(Bucket=S3_BUCKET, Key=zip_key)
+    original_bytes = io.BytesIO(zip_obj["Body"].read())
+
+    with zipfile.ZipFile(original_bytes) as z:
+        # Copy all existing files except meta.json
+        existing = {name: z.read(name) for name in z.namelist() if name != "meta.json"}
+        try:
+            zip_meta = json.loads(z.read("meta.json"))
+        except KeyError:
+            zip_meta = {}
+    zip_meta["notes"] = notes
+
+    # Re‑package zip with updated meta
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z_new:
+        # Preserve original files
+        for name, data in existing.items():
+            z_new.writestr(name, data)
+        # Write updated meta
+        z_new.writestr("meta.json", json.dumps(zip_meta))
+
+    buf.seek(0)
+    s3.put_object(Bucket=S3_BUCKET, Key=zip_key, Body=buf.read())
+
+
+def _zip_project(
+    author: str, name: str, snippet: str, data_map: dict, notes: str
+) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("snippet.py", snippet)
@@ -205,6 +254,7 @@ def _zip_project(author: str, name: str, snippet: str, data_map: dict) -> bytes:
                 datetime.datetime.now(ZoneInfo("America/Los_Angeles"))
                 + datetime.timedelta(days=90)
             ).strftime("%Y-%m-%d"),
+            "notes": notes.strip(),
         }
         z.writestr("meta.json", json.dumps(meta))
         for fname, df in data_map.items():
@@ -213,14 +263,16 @@ def _zip_project(author: str, name: str, snippet: str, data_map: dict) -> bytes:
     return buf.read()
 
 
-def save_project_s3(author: str, name: str, snippet: str, data_map: dict) -> None:
+def save_project_s3(
+    author: str, name: str, snippet: str, data_map: dict, notes: str
+) -> None:
     author = author.strip()
     name = name.strip()
     project_id = str(uuid.uuid4())
     zip_key = f"projects/{project_id}.zip"
     meta_key = f"index/{project_id}.json"
 
-    body = _zip_project(author, name, snippet, data_map)
+    body = _zip_project(author, name, snippet, data_map, notes)
     # 1️⃣ upload ZIP
     s3.put_object(Bucket=S3_BUCKET, Key=zip_key, Body=body)
 
@@ -235,6 +287,7 @@ def save_project_s3(author: str, name: str, snippet: str, data_map: dict) -> Non
             datetime.datetime.now(ZoneInfo("America/Los_Angeles"))
             + datetime.timedelta(days=90)
         ).strftime("%Y-%m-%d"),
+        "notes": notes.strip(),
     }
     s3.put_object(
         Bucket=S3_BUCKET,
@@ -246,7 +299,7 @@ def save_project_s3(author: str, name: str, snippet: str, data_map: dict) -> Non
 
 # --- Update existing project helper ---
 def update_project_s3(
-    project_id: str, author: str, name: str, snippet: str, data_map: dict
+    project_id: str, author: str, name: str, snippet: str, data_map: dict, notes: str
 ):
     """
     Overwrite an existing project ZIP + meta (keep its current expires_at).
@@ -259,7 +312,7 @@ def update_project_s3(
     meta = json.loads(meta_obj["Body"].read())
     expires = meta.get("expires_at", "")
 
-    body = _zip_project(author, name, snippet, data_map)
+    body = _zip_project(author, name, snippet, data_map, notes)
     s3.put_object(Bucket=S3_BUCKET, Key=zip_key, Body=body)
 
     meta.update(
@@ -270,6 +323,7 @@ def update_project_s3(
                 "%B %d, %Y"
             ),
             "expires_at": expires,  # unchanged
+            "notes": notes.strip(),
         }
     )
     s3.put_object(
@@ -329,7 +383,7 @@ def set_project_expiration(project_id: str, expires_at: str | None):
 
 def list_projects_s3() -> list[dict]:
     """
-    Return list of {key, author, name, saved_at} using meta index objects.
+    Return list of {key, author, name, saved_at, notes} using meta index objects.
     """
     paginator = s3.get_paginator("list_objects_v2")
     projects = []
@@ -340,14 +394,17 @@ def list_projects_s3() -> list[dict]:
             )
             meta["author"] = meta.get("author", "").strip()
             meta["name"] = meta.get("name", "").strip()
+            meta["notes"] = meta.get("notes", "")
             project_id = Path(obj["Key"]).stem
             zip_key = f"projects/{project_id}.zip"
             projects.append({"key": zip_key, **meta})
     return sorted(projects, key=lambda x: x["saved_at"], reverse=True)
 
 
-def load_project_s3(key: str) -> tuple[str, dict]:
-    """Return (snippet, data_map) for project stored at *key*."""
+def load_project_s3(key: str) -> tuple[str, dict, dict]:
+    """
+    Return (snippet, data_map, meta) for project stored at *key*.
+    """
     obj = s3.get_object(Bucket=S3_BUCKET, Key=key)
     with zipfile.ZipFile(io.BytesIO(obj["Body"].read())) as z:
         snippet = z.read("snippet.py").decode()
@@ -356,7 +413,8 @@ def load_project_s3(key: str) -> tuple[str, dict]:
             for name in z.namelist()
             if name.startswith("data/")
         }
-    return snippet, data_map
+        meta = json.loads(z.read("meta.json").decode())
+    return snippet, data_map, meta
 
 
 # ── Sidebar navigation ──────────────────────────────────────────────────────
@@ -366,6 +424,14 @@ page = st.sidebar.radio("Navigate:", ["Workspace", "Projects"], key="page")
 if page == "Workspace":
     # ── Header & Reset ────────────────────────────────────────────
     st.markdown("### Workspace")
+    # --- Ensure notes state exists ---------------------------------
+    if "notes_ws" not in st.session_state:
+        st.session_state["notes_ws"] = ""
+
+    # --- live sync helper so notes never vanish on rerun -----------------
+    def _sync_notes():
+        # copy the live textarea buffer into the canonical key each keystroke
+        st.session_state["notes_ws"] = st.session_state.get("__live_notes", "")
 
     # maintain an uploader_key to force file_uploader to forget selected files
     if "uploader_key" not in st.session_state:
@@ -387,6 +453,7 @@ if page == "Workspace":
             "current_project_id",
             "current_project_author",
             "current_project_name",
+            "notes_ws",
         ]:
             st.session_state.pop(k, None)
         # Make sure uploader logic starts clean
@@ -441,10 +508,12 @@ if page == "Workspace":
 
     # ── Show previews regardless of how data_map was populated (upload or project load)
     if st.session_state["data_map"]:
-        st.markdown("#### 📄 File previews")
-        for name, df_tmp in st.session_state["data_map"].items():
-            st.success(f"Preview of **{name}**:")
-            st.dataframe(df_tmp.head())
+        previews = st.container()  # stable position in widget tree
+        with previews:
+            st.markdown("#### 📄 File previews")
+            for name, df_tmp in st.session_state["data_map"].items():
+                st.success(f"Preview of **{name}**:")
+                st.dataframe(df_tmp.head())
 
     # --- Safe import wrapper (uses global safe_import) -----------------------------
     # (Already defined at module level)
@@ -549,15 +618,23 @@ if page == "Workspace":
                 mime="text/html",
             )
 
-        # ── Save to Projects (S3) ───────────────────────────────────────
+        # --- Additional Notes (persistent) -------------------------------------
+        st.markdown("### 🗒️ Additional notes")
+        st.text_area(
+            "Optional notes for this analysis",
+            key="__live_notes",
+            value=st.session_state["notes_ws"],
+            on_change=_sync_notes,
+            height=100,
+        )
+
+        # --- Save / Update -----------------------------------------------------
         st.markdown("### ✅ Save this result")
-        # Inline success banner shown right where the user clicked “Save”
         if st.session_state.get("save_success"):
             st.success(st.session_state.pop("save_success"))
 
         project_id = st.session_state.get("current_project_id")
 
-        # Two buttons when editing an existing project; otherwise just "Save as new"
         if project_id:
             col_new, col_update, _ = st.columns([0.12, 0.12, 0.50])
             if col_new.button("💾 Save as New"):
@@ -571,6 +648,7 @@ if page == "Workspace":
                     st.session_state.get("current_project_name", "").strip(),
                     st.session_state["snippet"],
                     st.session_state["data_map"],
+                    st.session_state.get("notes_ws", ""),
                 )
                 st.success("✅ Project updated!")
         else:
@@ -596,6 +674,73 @@ if page == "Workspace":
                             proj_ws.strip(),
                             st.session_state["snippet"],
                             st.session_state["data_map"],
+                            st.session_state.get("notes_ws", ""),
+                        )
+                        st.session_state["save_success"] = "✅ New project saved!"
+                        for k in ["show_save_form", "saving_mode"]:
+                            st.session_state.pop(k, None)
+                        st.rerun()
+    # Render notes when the snippet hasn't executed yet (keeps the widget alive)
+    if not ("snippet" in st.session_state and st.session_state["data_map"]):
+        # --- Additional Notes (persistent) -------------------------------------
+        st.markdown("### 🗒️ Additional notes")
+        st.text_area(
+            "Optional notes for this analysis",
+            key="__live_notes",
+            value=st.session_state["notes_ws"],
+            on_change=_sync_notes,
+            height=100,
+        )
+
+        # ── Save to Projects (S3) ───────────────────────────────────────
+        st.markdown("### ✅ Save this result")
+        # Inline success banner shown right where the user clicked “Save”
+        if st.session_state.get("save_success"):
+            st.success(st.session_state.pop("save_success"))
+
+        project_id = st.session_state.get("current_project_id")
+
+        # Two buttons when editing an existing project; otherwise just "Save as new"
+        if project_id:
+            col_new, col_update, _ = st.columns([0.12, 0.12, 0.50])
+            if col_new.button("💾 Save as New"):
+                st.session_state["show_save_form"] = True
+                st.session_state["saving_mode"] = "new"
+                st.rerun()
+            if col_update.button("⟲ Update this Project"):
+                update_project_s3(
+                    project_id,
+                    st.session_state.get("current_project_author", "Unknown").strip(),
+                    st.session_state.get("current_project_name", "").strip(),
+                    st.session_state["snippet"],
+                    st.session_state["data_map"],
+                    st.session_state.get("notes_ws", ""),
+                )
+                st.success("✅ Project updated!")
+        else:
+            if st.button("💾 Save to Projects"):
+                st.session_state["show_save_form"] = True
+                st.session_state["saving_mode"] = "new"
+                st.rerun()
+
+        if st.session_state.get("show_save_form"):
+            with st.form("save_project_form", clear_on_submit=False):
+                st.info(
+                    "Tip: choose a descriptive title like “Q2 Regional Sales – CA” so you and your peers can recognize it later."
+                )
+                author_ws = st.text_input("Your name", key="author_ws")
+                proj_ws = st.text_input("Project name", key="proj_ws")
+                submitted = st.form_submit_button("Save")
+                if submitted:
+                    if not (author_ws and proj_ws):
+                        st.warning("Please fill in both fields.")
+                    else:
+                        save_project_s3(
+                            author_ws.strip(),
+                            proj_ws.strip(),
+                            st.session_state["snippet"],
+                            st.session_state["data_map"],
+                            st.session_state.get("notes_ws", ""),
                         )
                         # Persist success message so it shows *after* the rerun
                         st.session_state["save_success"] = "✅ New project saved!"
@@ -642,14 +787,28 @@ elif page == "Projects":
         st.info("No projects saved yet.")
     else:
         for p in projects:
-            col1, col_exp, col_perm, col_load, col_del = st.columns([3, 2, 1, 1, 1])
+            # Order: details | expiration badge | no‑expiry toggle | notes | load | delete
+            col1, col_exp, col_perm, col_notes, col_load, col_del = st.columns(
+                [3, 2, 1, 3, 1, 1]
+            )
             badge = expiry_badge(p.get("expires_at", ""))
             col1.write(f"{p['author']} — **{p['name']}**  \n*saved {p['saved_at']}*")
 
             col_exp.write(f"Expiration: {badge}")
 
-            # Toggle expiration
+            # Editable notes area
             safe_id = p["key"].replace("/", "_").replace(".", "_").replace("-", "_")
+            note_key = f"note_{safe_id}"
+            note_val = st.session_state.get(note_key, p.get("notes", ""))
+            note_val = col_notes.text_area(
+                "Notes", value=note_val, key=note_key, height=80
+            )
+            if col_notes.button("Save notes", key=f"save_{safe_id}"):
+                update_project_notes(Path(p["key"]).stem, st.session_state[note_key])
+                st.success("Notes saved!")
+                st.rerun()
+
+            # Toggle expiration
             perm_key = f"perm_{safe_id}"
             if p.get("expires_at") == "never":
                 if col_perm.button("🔓 Enable", key=perm_key):
@@ -664,7 +823,7 @@ elif page == "Projects":
                     st.rerun()
 
             if col_load.button("Load", key=f"load_{safe_id}"):
-                snippet, data_map = load_project_s3(p["key"])
+                snippet, data_map, meta = load_project_s3(p["key"])
                 st.session_state["data_map"] = data_map
                 # Track loaded project id
                 st.session_state["current_project_id"] = Path(p["key"]).stem
@@ -682,6 +841,8 @@ elif page == "Projects":
                 st.session_state["editor_key"] = (
                     st.session_state.get("editor_key", 0) + 1
                 )
+                # Workspace notes
+                st.session_state["notes_ws"] = meta.get("notes", "")
                 # Overwrite any previous ID
                 st.rerun()
 
