@@ -1,8 +1,7 @@
 [server]
 port = 8501
-enableXsrfProtection = false       # inside container
+enableXsrfProtection = true
 headless = true
-enableCORS = false
 
 [experimental]
 auth = true 
