@@ -6,7 +6,7 @@ FlashDash – CSV Visualizer — multi‑file
 • Paste Python that uses:
       • df_all     → concatenation of every upload, with column __source__
       • df_<stem>  → individual dataframe per file (filename stem becomes variable name)
-• Click ▶️ Run code  → snippet executes on the server in a minimal sandbox.
+• Click ▶️ Run code  → snippet executes on the server with guard rails (not a sandbox).
 • If the snippet sets a variable named `fig`, an interactive HTML download button appears.
 """
 # Requires Google OAuth secrets in .streamlit/secrets.toml
@@ -31,27 +31,25 @@ from zoneinfo import ZoneInfo
 
 from botocore.exceptions import ClientError
 
-# ── Sandbox safety helpers ──────────────────────────────────────
-DANGEROUS_MODULES = {
-    "os",
-    "sys",
-    "subprocess",
-    "socket",
-    "shutil",
-    "pathlib",
-    "importlib",
-    "inspect",
-    "builtins",
-    "pkg_resources",
-}
+# ── Sandbox safety helpers (see access.py; guard rails, not a sandbox) ─────
+from access import (
+    SnippetRejected,
+    SnippetStreamlit,
+    check_snippet,
+    is_allowed,
+    safe_builtins as build_safe_builtins,
+)
 
 
-def safe_import(name, globals=None, locals=None, fromlist=(), level=0):
-    """Custom __import__ that blocks risky top‑level modules inside user snippet."""
-    base = name.split(".")[0]
-    if base in DANGEROUS_MODULES:
-        raise ImportError(f"Import of '{base}' is blocked in this sandbox.")
-    return __import__(name, globals, locals, fromlist, level)
+def _access_settings():
+    """Optional [access] block in Streamlit secrets:
+    allowed_domain = "sunderstorm.com"; allowed_emails = ["a@sunderstorm.com"]."""
+    try:
+        block = st.secrets.get("access", {}) or {}
+    except Exception:
+        block = {}
+    return (block.get("allowed_domain") or "sunderstorm.com",
+            block.get("allowed_emails") or [])
 
 
 # Helper to build combined dataframe
@@ -158,6 +156,17 @@ if not st.user.is_logged_in:
     st.write("Please log in with Google to continue.")
     st.button("Log in with Google", on_click=st.login, type="primary")
     st.stop()  # halt script until authenticated
+
+_allowed_domain, _allowed_emails = _access_settings()
+if not is_allowed(st.user, _allowed_domain, _allowed_emails):
+    st.markdown("## 🔐 Private application")
+    st.error(
+        f"FlashDash is only for Sunderstorm Google accounts"
+        f"{' on the access list' if _allowed_emails else ''}. "
+        "Sign out and sign in with your Sunderstorm account, or ask IT for access."
+    )
+    st.button("Log out", on_click=st.logout)
+    st.stop()  # nothing below runs for accounts that are not allowed
 else:
     with st.sidebar:
         st.success(f"Signed in as **{st.user.name}**")
@@ -515,8 +524,7 @@ if page == "Workspace":
                 st.success(f"Preview of **{name}**:")
                 st.dataframe(df_tmp.head())
 
-    # --- Safe import wrapper (uses global safe_import) -----------------------------
-    # (Already defined at module level)
+    # --- Pasted-code guard rails live in access.py ---------------------------------
 
     # ── 2) Code box ──────────────────────────────────────────────────────────────
     default_code = textwrap.dedent("""
@@ -548,30 +556,12 @@ if page == "Workspace":
     if "snippet" in st.session_state and st.session_state["data_map"]:
         code_to_run = st.session_state["snippet"]
 
-        # Auto‑expose every harmless builtin; block only dangerous ones
-        safe_builtins = {
-            name: getattr(builtins, name)
-            for name in dir(builtins)
-            if name
-            not in {
-                "open",
-                "compile",
-                "eval",
-                "exec",
-                "input",
-                "exit",
-                "quit",
-                "help",
-                "breakpoint",
-                "importlib",  # explicit module blocked
-            }
-            and not name.startswith("_")
-        }
-        safe_builtins["__import__"] = safe_import  # guarded import
+        # Harmless built-ins only; risky ones and imports are blocked
+        safe_builtins = build_safe_builtins(builtins)
 
         sandbox = {
             "__builtins__": safe_builtins,
-            "st": st,
+            "st": SnippetStreamlit(st),
             "pd": pd,
             "px": px,
             "alt": alt,
@@ -600,7 +590,10 @@ if page == "Workspace":
 
         # Execute
         try:
+            check_snippet(code_to_run)
             exec(code_to_run, sandbox)
+        except SnippetRejected as e:
+            st.error(f"This code was not run: {e}")
         except Exception as e:
             st.exception(e)
 
