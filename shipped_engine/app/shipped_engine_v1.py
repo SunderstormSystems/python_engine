@@ -158,6 +158,33 @@ if not st.user.is_logged_in:
     st.write("Please log in with Google to continue.")
     st.button("Log in with Google", on_click=st.login, type="primary")
     st.stop()  # halt script until authenticated
+
+# Company accounts only: a signed-in Google account must be a verified
+# sunderstorm.com Workspace account (optionally on an allow-list in secrets).
+from access import is_allowed
+
+
+def _access_settings():
+    """Optional [access] block in Streamlit secrets:
+    allowed_domain = "sunderstorm.com"; allowed_emails = ["a@sunderstorm.com"]."""
+    try:
+        block = st.secrets.get("access", {}) or {}
+    except Exception:
+        block = {}
+    return (block.get("allowed_domain") or "sunderstorm.com",
+            block.get("allowed_emails") or [])
+
+
+_allowed_domain, _allowed_emails = _access_settings()
+if not is_allowed(st.user, _allowed_domain, _allowed_emails):
+    st.markdown("## 🔐 Private application")
+    st.error(
+        "FlashDash is only for Sunderstorm Google accounts"
+        f"{' on the access list' if _allowed_emails else ''}. "
+        "Sign out and sign in with your Sunderstorm account, or ask IT for access."
+    )
+    st.button("Log out", on_click=st.logout)
+    st.stop()  # nothing below runs for accounts that are not allowed
 else:
     with st.sidebar:
         st.success(f"Signed in as **{st.user.name}**")
