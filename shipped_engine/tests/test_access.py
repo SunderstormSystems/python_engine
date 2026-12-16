@@ -169,4 +169,19 @@ def test_gate_runs_before_anything_after_login():
     assert "st.stop()" in refused
 
 
+def test_exec_is_checked_and_uses_restricted_st():
+    src = _app_source()
+    exec_at = src.index("exec(code_to_run, sandbox)")
+    assert src.rindex("check_snippet(code_to_run)", 0, exec_at) < exec_at
+    assert '"st": SnippetStreamlit(st)' in src
+    tree = ast.parse(src)
+    raw_st = [n for n in ast.walk(tree) if isinstance(n, ast.Dict)
+              and any(isinstance(k, ast.Constant) and k.value == "st" for k in n.keys)
+              and any(isinstance(v, ast.Name) and v.id == "st" for v in n.values)]
+    assert not raw_st, "snippet globals must not receive the real st module"
 
+
+def test_xsrf_protection_on():
+    cfg = open(os.path.join(APP_DIR, "..", ".streamlit", "config.toml"), encoding="utf-8").read()
+    assert "enableXsrfProtection = true" in cfg
+    assert "enableXsrfProtection = false" not in cfg
