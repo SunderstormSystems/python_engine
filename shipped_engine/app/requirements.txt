@@ -1,5 +1,5 @@
-streamlit>=1.42.0      
-Authlib>=1.3.2          
+# Include the complete Google login stack, including Authlib's HTTP client.
+streamlit[auth]>=1.68.0,<2
 streamlit-ace==0.1.1
 pandas==2.2.2
 altair==5.3.0
